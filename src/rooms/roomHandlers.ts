@@ -446,10 +446,98 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       io.to(adminSocketId).emit('access_requested', {
         userId,
         username: dbUser?.username,
+        avatarUrl: dbUser?.avatar_url ?? null,
         roomUid,
       });
     }
   });
+
+  socket.on(
+    'invite_to_room',
+    async (payload: { roomUid: string; targetUserId: string }) => {
+      const roomUid = payload?.roomUid?.trim();
+      const targetUserId = payload?.targetUserId;
+      if (!roomUid || !targetUserId) return;
+
+      const inviterId = getUserId(socket);
+      if (targetUserId === inviterId) return;
+
+      const room = getRoom(roomUid);
+      let dbRoom: DbRoom | null = null;
+
+      if (room) {
+        if (!requireAdmin(socket, room)) return;
+        if (room.participants.has(targetUserId)) {
+          emitError(socket, ErrorCodes.FORBIDDEN, 'User is already in this room.');
+          return;
+        }
+      } else {
+        dbRoom = await fetchDbRoom(roomUid);
+        if (!dbRoom) {
+          emitError(socket, ErrorCodes.NOT_FOUND, 'Room not found.');
+          return;
+        }
+        if (dbRoom.created_by !== inviterId) {
+          emitError(socket, ErrorCodes.FORBIDDEN, 'Only the room admin can invite.');
+          return;
+        }
+        if (dbRoom.status === 'closed') {
+          emitError(socket, ErrorCodes.ROOM_CLOSED, 'This room is closed.');
+          return;
+        }
+      }
+
+      if (!dbRoom) {
+        dbRoom = await fetchDbRoom(roomUid);
+      }
+      if (!dbRoom) {
+        emitError(socket, ErrorCodes.NOT_FOUND, 'Room not found.');
+        return;
+      }
+
+      if (await isBanned(dbRoom.id, targetUserId)) {
+        emitError(socket, ErrorCodes.BANNED, 'That user is banned from this room.');
+        return;
+      }
+
+      const { data: friendships } = await supabase
+        .from('friendships')
+        .select('id, requester_id, recipient_id, status')
+        .eq('status', 'accepted')
+        .or(`requester_id.eq.${inviterId},recipient_id.eq.${inviterId}`);
+
+      const friendship = (friendships ?? []).find(
+        (row) =>
+          (row.requester_id === inviterId && row.recipient_id === targetUserId) ||
+          (row.requester_id === targetUserId && row.recipient_id === inviterId)
+      );
+
+      if (!friendship) {
+        emitError(socket, ErrorCodes.FORBIDDEN, 'You can only invite friends.');
+        return;
+      }
+
+      addPendingApproval(roomUid, targetUserId);
+
+      const inviterParticipant = room?.participants.get(inviterId);
+      const inviterProfile = inviterParticipant
+        ? null
+        : await fetchDbUser(inviterId);
+
+      const targetSocketId = getSocketIdForUser(targetUserId);
+      if (targetSocketId) {
+        io.to(targetSocketId).emit('room_invited', {
+          roomUid,
+          roomName: room?.name ?? dbRoom.name,
+          fromUserId: inviterId,
+          fromUsername:
+            inviterParticipant?.username ?? inviterProfile?.username,
+          fromAvatarUrl:
+            inviterParticipant?.avatarUrl ?? inviterProfile?.avatar_url ?? null,
+        });
+      }
+    }
+  );
 
   socket.on(
     'approve_access',

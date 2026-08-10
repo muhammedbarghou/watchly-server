@@ -1,0 +1,98 @@
+export type Role = 'admin' | 'moderator' | 'viewer';
+
+export type PlaybackStatus = 'playing' | 'paused';
+
+export interface Participant {
+  userId: string;
+  username: string;
+  avatarUrl: string | null;
+  role: Role;
+  playbackControl: boolean;
+  muted: boolean;
+  mutedByAdmin: boolean;
+  socketId: string;
+  joinedAt: number;
+}
+
+export interface PlaybackState {
+  status: PlaybackStatus;
+  positionMs: number;
+  serverTime: number;
+}
+
+export interface RoomState {
+  roomUid: string;
+  dbRoomId: string;
+  name: string | null;
+  adminId: string;
+  videoUrl: string;
+  maxParticipants: number;
+  isPrivate: boolean;
+  playback: PlaybackState;
+  participants: Map<string, Participant>;
+}
+
+/** Frontend-facing participant shape */
+export interface PublicParticipant {
+  id: string;
+  username: string;
+  avatarUrl: string | null;
+  role: Role;
+  muted: boolean;
+  mutedByAdmin: boolean;
+  hasPlaybackControl: boolean;
+}
+
+export interface PublicRoomState {
+  roomUid: string;
+  name: string | null;
+  videoUrl: string;
+  adminId: string;
+  participants: PublicParticipant[];
+  playbackState: PlaybackState;
+}
+
+export interface RoomError {
+  code: string;
+  message: string;
+}
+
+export const ErrorCodes = {
+  NOT_FOUND: 'NOT_FOUND',
+  BAD_PASSWORD: 'BAD_PASSWORD',
+  FORBIDDEN: 'FORBIDDEN',
+  BANNED: 'BANNED',
+  ROOM_FULL: 'ROOM_FULL',
+  ROOM_CLOSED: 'ROOM_CLOSED',
+  RATE_LIMITED: 'RATE_LIMITED',
+} as const;
+
+export function toPublicParticipant(p: Participant): PublicParticipant {
+  return {
+    id: p.userId,
+    username: p.username,
+    avatarUrl: p.avatarUrl,
+    role: p.role,
+    muted: p.muted,
+    mutedByAdmin: p.mutedByAdmin,
+    hasPlaybackControl: p.playbackControl || p.role === 'admin',
+  };
+}
+
+export function toPublicRoomState(room: RoomState): PublicRoomState {
+  return {
+    roomUid: room.roomUid,
+    name: room.name,
+    videoUrl: room.videoUrl,
+    adminId: room.adminId,
+    participants: [...room.participants.values()].map(toPublicParticipant),
+    playbackState: { ...room.playback },
+  };
+}
+
+export function computePlaybackPosition(playback: PlaybackState, now = Date.now()): number {
+  if (playback.status !== 'playing') {
+    return playback.positionMs;
+  }
+  return playback.positionMs + (now - playback.serverTime);
+}

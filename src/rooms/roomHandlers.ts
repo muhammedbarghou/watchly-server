@@ -123,6 +123,33 @@ async function isBanned(dbRoomId: string, userId: string): Promise<boolean> {
   return Boolean(data);
 }
 
+/** Persist closed status so the room drops from friends' live feeds. */
+async function closeDbRoom(roomUid: string): Promise<void> {
+  const { error } = await supabase
+    .from('rooms')
+    .update({ status: 'closed' })
+    .eq('uid', roomUid)
+    .eq('status', 'active');
+
+  if (error) {
+    console.error('[rooms] failed to close room', roomUid, error.message);
+  }
+}
+
+/** Dissolve an in-memory room after closing it in Postgres. */
+function dissolveRoom(io: Server, room: RoomState, exceptUserId?: string): void {
+  for (const participant of room.participants.values()) {
+    if (exceptUserId && participant.userId === exceptUserId) continue;
+    const targetSocket = io.sockets.sockets.get(participant.socketId);
+    if (targetSocket) {
+      emitError(targetSocket, ErrorCodes.ROOM_CLOSED, 'This room is closed.');
+      setRoomUid(targetSocket, undefined);
+      void targetSocket.leave(room.roomUid);
+    }
+  }
+  deleteRoom(room.roomUid);
+}
+
 function ensureHeartbeat(io: Server): void {
   if (heartbeatStarted) return;
   heartbeatStarted = true;
@@ -171,12 +198,21 @@ function removeParticipant(io: Server, socket: Socket): void {
   }
 
   const wasAdmin = room.adminId === userId;
+  const wasCreator = room.createdBy === userId;
   room.participants.delete(userId);
   void socket.leave(roomUid);
   setRoomUid(socket, undefined);
 
   if (room.participants.size === 0) {
     deleteRoom(roomUid);
+    void closeDbRoom(roomUid);
+    return;
+  }
+
+  // Creator leaving ends the session — no longer "live" for friends.
+  if (wasCreator) {
+    void closeDbRoom(roomUid);
+    dissolveRoom(io, room);
     return;
   }
 
@@ -299,6 +335,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         roomUid: dbRoom.uid,
         dbRoomId: dbRoom.id,
         name: dbRoom.name,
+        createdBy: dbRoom.created_by,
         adminId: dbRoom.created_by,
         videoUrl: dbRoom.video_url,
         maxParticipants: dbRoom.max_participants,

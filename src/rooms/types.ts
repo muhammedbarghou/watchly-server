@@ -24,6 +24,7 @@ export interface RoomState {
   roomUid: string;
   dbRoomId: string;
   name: string | null;
+  createdBy: string;
   adminId: string;
   videoUrl: string;
   maxParticipants: number;

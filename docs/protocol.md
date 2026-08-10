@@ -1,0 +1,396 @@
+# Socket.io protocol
+
+Client API for the Watchly realtime server. Connect with Socket.io to the server origin; authenticate via handshake auth (not query string).
+
+## Connection
+
+```ts
+io(SERVER_URL, {
+  auth: { token: supabaseAccessToken }, // required JWT
+});
+```
+
+| Rule | Detail |
+|---|---|
+| Auth | `handshake.auth.token` verified with `supabase.auth.getUser` |
+| Failure | Connection rejected (`Missing auth token` / `Invalid or expired token`) |
+| HTTP | Only `GET /health` besides the Socket.io endpoint |
+
+After connect, the socket has `userId` set server-side. Emit room events only after a successful `join_room` unless noted (e.g. `request_access`, `invite_to_room` before join).
+
+---
+
+## Shared shapes
+
+### Error (`error` event)
+
+```ts
+{ code: string; message: string }
+```
+
+| Code | Meaning |
+|---|---|
+| `NOT_FOUND` | Room (or related resource) missing |
+| `BAD_PASSWORD` | Private room password missing/wrong |
+| `FORBIDDEN` | Not allowed (not admin, not friend, profile missing, etc.) |
+| `BANNED` | User is in `room_bans` for that room |
+| `ROOM_FULL` | At `max_participants` |
+| `ROOM_CLOSED` | Room status is closed / dissolved |
+| `RATE_LIMITED` | Too many join/request attempts |
+
+### Public participant
+
+```ts
+{
+  id: string;
+  username: string;
+  avatarUrl: string | null;
+  role: 'admin' | 'moderator' | 'viewer';
+  muted: boolean;
+  mutedByAdmin: boolean;
+  hasPlaybackControl: boolean; // true if playbackControl or role === 'admin'
+}
+```
+
+### Public room state (`room_state`)
+
+```ts
+{
+  roomUid: string;
+  name: string | null;
+  videoUrl: string;
+  adminId: string;
+  participants: PublicParticipant[];
+  playbackState: {
+    status: 'playing' | 'paused';
+    positionMs: number;
+    serverTime: number; // epoch ms when positionMs was anchored
+  };
+}
+```
+
+### Playback sync payload
+
+```ts
+{
+  status: 'playing' | 'paused';
+  positionMs: number;
+  serverTime: number;
+}
+```
+
+While `playing`, clients estimate current position as  
+`positionMs + (Date.now() - serverTime)` (same idea as server `computePlaybackPosition`).
+
+---
+
+## Event index
+
+### Client → server
+
+| Event | In room? | Who |
+|---|---|---|
+| `join_room` | no | any authenticated user |
+| `leave_room` | yes | self |
+| `request_access` | no | any authenticated user |
+| `invite_to_room` | optional | admin / creator |
+| `approve_access` | optional | admin / creator |
+| `deny_access` | optional | admin / creator |
+| `playback_control` | yes | admin or granted playback |
+| `sync_ping` | — | no-op in v1 |
+| `grant_playback_control` | yes | admin |
+| `mute_user` | yes | admin |
+| `self_mute` | yes | self |
+| `kick_user` | yes | admin |
+| `ban_user` | yes | admin |
+| `transfer_admin` | yes | admin |
+| `chat_message` | yes | participant |
+| `rtc_offer` | yes | participant → peer |
+| `rtc_answer` | yes | participant → peer |
+| `rtc_ice_candidate` | yes | participant → peer |
+
+### Server → client
+
+| Event | Audience |
+|---|---|
+| `error` | requesting socket |
+| `room_state` | joiner |
+| `user_joined` | others in room |
+| `user_left` | room |
+| `access_requested` | admin/creator socket |
+| `room_invited` | invitee |
+| `access_approved` | requester |
+| `access_denied` | requester |
+| `playback_sync` | room (+ 5s heartbeat) |
+| `playback_control_granted` | room |
+| `user_muted` | room |
+| `user_kicked` / `user_banned` | target |
+| `admin_changed` | room |
+| `chat_message` | room |
+| `rtc_offer` / `rtc_answer` / `rtc_ice_candidate` | target peer |
+
+---
+
+## Rooms & access
+
+### `join_room` → `room_state` / `user_joined` / `error`
+
+**Direction:** client → server  
+
+**Payload:**
+
+```ts
+{ roomUid: string; password?: string }
+```
+
+**Behavior:**
+
+1. Rate limit: 10 attempts / 60s per `userId` + `roomUid`
+2. Load room from Postgres; reject if missing, closed, or banned
+3. Private room: password bcrypt-check **or** consume one-shot pending approval (invite/approve)
+4. Capacity check; load user profile from `users`
+5. Leave previous room if switching
+6. Create in-memory room on first join (admin = creator, playback paused at 0)
+7. Upsert participant; `socket.join(roomUid)`
+
+**Emits:**
+
+- To joiner: `room_state` (full public state)
+- To others: `user_joined` `{ user: PublicParticipant }`
+- On failure: `error`
+
+Creator reconnect restores them as admin.
+
+---
+
+### `leave_room`
+
+**Payload:** none  
+
+Removes participant. See leave side effects under disconnect.
+
+---
+
+### `disconnect` (Socket.io built-in)
+
+Same cleanup as `leave_room`:
+
+| Situation | Effect |
+|---|---|
+| Last participant | Delete in-memory room; set DB `status = 'closed'` |
+| Creator leaves (others remain) | Close DB room; dissolve others with `error` `ROOM_CLOSED` |
+| Admin leaves (not creator) | Promote longest-present; emit `admin_changed` |
+| Otherwise | Emit `user_left` `{ userId }` |
+
+---
+
+### `request_access` → `access_requested` / `error`
+
+**Payload:** `{ roomUid: string }`  
+
+For users who want in without (or before) password; notifies admin.
+
+**Emits to admin socket:**
+
+```ts
+{
+  userId: string;
+  username?: string;
+  avatarUrl: string | null;
+  roomUid: string;
+}
+```
+
+Admin is in-memory `adminId` if the room is live, else DB `created_by` if connected. Same rate limit as join.
+
+---
+
+### `invite_to_room` → `room_invited` / `error`
+
+**Payload:** `{ roomUid: string; targetUserId: string }`  
+
+**Who:** live-room admin, or DB creator if room not in memory.  
+
+**Gates:** cannot invite self; target not already in room; target not banned; must be **accepted friends**.
+
+Adds pending approval (target can `join_room` without password once).
+
+**Emits to target (if connected):**
+
+```ts
+{
+  roomUid: string;
+  roomName: string | null;
+  fromUserId: string;
+  fromUsername?: string;
+  fromAvatarUrl: string | null;
+}
+```
+
+---
+
+### `approve_access` → `access_approved`
+
+**Payload:** `{ roomUid: string; targetUserId: string }`  
+
+Admin/creator. Clears pending request, adds pending approval.
+
+**Emits to target:** `{ roomUid: string }`
+
+---
+
+### `deny_access` → `access_denied`
+
+**Payload:** `{ roomUid: string; targetUserId: string }`  
+
+Admin/creator. Clears pending request only.
+
+**Emits to target:** `{ roomUid: string }`
+
+---
+
+## Playback
+
+### `playback_control` → `playback_sync`
+
+**Payload:**
+
+```ts
+{ action: 'play' | 'pause' | 'seek'; positionMs: number }
+```
+
+**Who:** `role === 'admin'` or `playbackControl === true`.
+
+Updates authoritative playback and broadcasts `playback_sync` to the room.
+
+`seek` keeps current status (playing/paused) but sets `positionMs`.
+
+---
+
+### `sync_ping`
+
+**Payload:** `{ clientPositionMs: number }`  
+
+**v1:** ignored. Clients should use `playback_sync` heartbeats (every 5s) to correct drift.
+
+---
+
+### `grant_playback_control` → `playback_control_granted`
+
+**Payload:** `{ targetUserId: string; granted: boolean }`  
+
+Admin only. No-op if target is admin.  
+
+**Emits:** `{ userId: string; granted: boolean }`
+
+---
+
+## Moderation
+
+### `mute_user` → `user_muted`
+
+**Payload:** `{ targetUserId: string; muted: boolean }`  
+
+Admin. Sets `muted` and `mutedByAdmin`.  
+
+**Emits:** `{ userId: string; muted: boolean; byAdmin: true }`
+
+---
+
+### `self_mute` → `user_muted` / `error`
+
+**Payload:** `{ muted: boolean }`  
+
+If `mutedByAdmin` and client tries to unmute → `FORBIDDEN`.  
+
+**Emits:** `{ userId: string; muted: boolean; byAdmin: false }`
+
+---
+
+### `kick_user` → `user_kicked` + `user_left`
+
+**Payload:** `{ targetUserId: string }`  
+
+Admin; cannot kick self. Target gets `user_kicked`; room gets `user_left`.
+
+---
+
+### `ban_user` → `user_banned` + `user_left`
+
+**Payload:** `{ targetUserId: string }`  
+
+Admin. Upserts `room_bans`, then same removal as kick with `user_banned` to target.
+
+---
+
+### `transfer_admin` → `admin_changed`
+
+**Payload:** `{ targetUserId: string }`  
+
+Current admin becomes viewer (playback control cleared); target becomes admin with playback control.
+
+**Emits:** `{ newAdminId: string }`
+
+---
+
+## Chat
+
+### `chat_message` (bidirectional)
+
+**Client payload:** `{ text?: string; roomUid?: string }`  
+
+`roomUid` falls back to `socket.data.roomUid`. Sender must be a participant. Empty text ignored; text clipped to **2000** chars.
+
+**Server broadcast to room:**
+
+```ts
+{
+  id: string;        // msg-<timestamp>-<hex>
+  userId: string;
+  username: string;
+  text: string;
+  timestamp: number; // epoch ms
+}
+```
+
+Not persisted. Lost on leave/restart/room close.
+
+---
+
+## WebRTC signaling
+
+All three events share the relay pattern: sender must be in a room; payload must include `targetUserId` of another participant; server forwards to that participant’s socket and adds `fromUserId`.
+
+### `rtc_offer` / `rtc_answer` / `rtc_ice_candidate`
+
+**Client → server (example):**
+
+```ts
+{
+  targetUserId: string;
+  payload?: unknown; // SDP / ICE — opaque to server
+  // other fields are forwarded as-is
+}
+```
+
+**Server → target:**
+
+```ts
+{
+  ...original,
+  fromUserId: string;
+}
+```
+
+No media flows through this server — signaling only.
+
+---
+
+## Heartbeat (server-initiated)
+
+Every **5 seconds**, for each non-empty in-memory room:
+
+1. If status is `playing`, advance `positionMs` / `serverTime` via `computePlaybackPosition`
+2. Emit `playback_sync` to the room
+
+Clients should treat this as the sync source of truth for drift correction.

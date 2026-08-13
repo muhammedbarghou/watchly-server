@@ -127,6 +127,7 @@ While `playing`, clients estimate current position as
 | `user_kicked` / `user_banned` | target |
 | `admin_changed` | room |
 | `chat_message` | room |
+| `rtc_ice_config` | joiner |
 | `rtc_offer` / `rtc_answer` / `rtc_ice_candidate` | target peer |
 
 ---
@@ -156,6 +157,7 @@ While `playing`, clients estimate current position as
 **Emits:**
 
 - To joiner: `room_state` (full public state)
+- To joiner: `rtc_ice_config` (STUN/TURN `iceServers`; see WebRTC section)
 - To others: `user_joined` `{ user: PublicParticipant }`
 - On failure: `error`
 
@@ -359,7 +361,28 @@ Not persisted. Lost on leave/restart/room close.
 
 ## WebRTC signaling
 
-All three events share the relay pattern: sender must be in a room; payload must include `targetUserId` of another participant; server forwards to that participant’s socket and adds `fromUserId`.
+All three relay events share the same pattern: sender must be in a room; payload must include `targetUserId` of another participant; server forwards to that participant’s socket and adds `fromUserId`.
+
+ICE credentials are minted separately and sent only to the joiner — never on `room_state`.
+
+### `rtc_ice_config`
+
+**Direction:** server → joiner (after a successful `join_room`)
+
+**Payload:**
+
+```ts
+{
+  iceServers: Array<{
+    urls: string | string[];
+    username?: string;
+    credential?: string;
+  }>;
+  ttlSec: number; // 0 when Twilio is unset or NTS failed (STUN-only fallback)
+}
+```
+
+When `TWILIO_ACCOUNT_SID` + `TWILIO_AUTH_TOKEN` are set, `iceServers` comes from Twilio NTS (STUN + TURN + TURNS, time-limited). Otherwise, or if Twilio is unreachable, the server emits a public STUN-only list so join still succeeds. Clients must wait for this event before creating `RTCPeerConnection` / `simple-peer`.
 
 ### `rtc_offer` / `rtc_answer` / `rtc_ice_candidate`
 

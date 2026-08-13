@@ -30,7 +30,7 @@ Health check: `GET /health` → `{ "status": "ok" }`.
 | [modules/auth.md](./modules/auth.md) | JWT handshake, `socket.data` |
 | [modules/rooms.md](./modules/rooms.md) | Join/leave, admin, playback, in-memory state |
 | [modules/chat.md](./modules/chat.md) | Ephemeral text chat |
-| [modules/rtc.md](./modules/rtc.md) | WebRTC offer/answer/ICE relay |
+| [modules/rtc.md](./modules/rtc.md) | WebRTC offer/answer/ICE relay + Twilio ICE config |
 
 Agent/dev invariants also live under `.cursor/rules/` (`realtime.mdc`, `data.mdc`). Those stay short; these docs explain behavior.
 
@@ -44,7 +44,7 @@ src/
   auth/                 Socket auth middleware
   rooms/                Room lifecycle, playback, moderation
   chat/                 Chat broadcast
-  rtc/                  WebRTC signaling relay
+  rtc/                  WebRTC signaling relay + ICE config minting
   util/                 Rate limiting
 scripts/
   manual-socket-test.ts Manual smoke test against a running server

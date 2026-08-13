@@ -24,6 +24,7 @@ import {
   toPublicParticipant,
   toPublicRoomState,
 } from './types';
+import { getIceConfig, STUN_ONLY_ICE_CONFIG } from '../rtc/iceConfig';
 import {
   checkRateLimit,
   JOIN_RATE_LIMIT,
@@ -386,6 +387,13 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
     socket.emit('room_state', toPublicRoomState(room));
     socket.to(roomUid).emit('user_joined', { user: toPublicParticipant(participant) });
+    void getIceConfig()
+      .then((iceConfig) => {
+        socket.emit('rtc_ice_config', iceConfig);
+      })
+      .catch(() => {
+        socket.emit('rtc_ice_config', STUN_ONLY_ICE_CONFIG);
+      });
   });
 
   socket.on('leave_room', () => {

@@ -17,8 +17,10 @@ Loaded by `src/config.ts` via `dotenv`.
 | `SUPABASE_URL` | yes | Project URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | one of | Preferred server key for Auth + DB |
 | `SUPABASE_SECRET_KEY` | one of | Fallback if service role unset (`sb_secret_...`) |
+| `TWILIO_ACCOUNT_SID` | no | Twilio NTS Account SID (with token: STUN+TURN credentials) |
+| `TWILIO_AUTH_TOKEN` | no | Twilio NTS Auth Token. If either Twilio var is unset, joiners get public STUN only |
 
-The publishable/anon key is **not** used by this server. Do not commit real secrets; keep them in `.env` (gitignored) or your host’s secret store.
+The publishable/anon key is **not** used by this server. Do not commit real secrets; keep them in `.env` (gitignored) or your host’s secret store. Never expose Twilio credentials to the Next.js client (`NEXT_PUBLIC_*`).
 
 ## Scripts
 
@@ -33,7 +35,7 @@ The publishable/anon key is **not** used by this server. Do not commit real secr
 
 `Dockerfile`: multi-stage build (Node 22 slim) → production image runs `node dist/index.js`, exposes `4000`.
 
-`docker-compose.yml`: builds the service, maps `4000:4000`, loads `.env`.
+`docker-compose.yml`: builds the service, maps `4000:4000`, loads `.env`. There is **no coturn service** — TURN cannot run on Render (HTTPS/WebSockets only; no public UDP or relay port range). Production TURN is Twilio NTS.
 
 ```bash
 docker compose up --build
@@ -43,14 +45,16 @@ docker compose up --build
 
 `GET /health` → `{ "status": "ok" }`  
 
-Useful for load balancer / VPS health checks. Does not verify Supabase connectivity.
+Useful for load balancer / Render health checks. Does not verify Supabase or Twilio connectivity.
 
-## Deploy notes (VPS)
+## Deploy notes (Render)
 
-- Self-hosting is intentional (see project context). Run behind a reverse proxy that supports WebSockets (nginx, Caddy, Traefik).
+- This Socket.io process is a Web Service: clients connect over `wss://`. Set `PORT` if the platform injects it (Render does).
 - Scale horizontally only with care: **live room state is in-process memory**. Multiple replicas without sticky sessions / shared state will split rooms. v1 assumption: single instance.
-- Process restart clears in-memory rooms and chat; DB `rooms.status` and `room_bans` survive.
+- Process restart clears in-memory rooms, chat, and the Twilio ICE-token cache; DB `rooms.status` and `room_bans` survive.
 - Ensure `CORS_ORIGIN` matches the production frontend origin exactly.
+- Voice NAT traversal: set `TWILIO_ACCOUNT_SID` + `TWILIO_AUTH_TOKEN` on the Render service. After join, the server emits `rtc_ice_config` with time-limited `iceServers`. Without these vars (or if NTS fails), joiners get public STUN only — voice will fail on symmetric NAT / many mobile networks.
+- Do not run coturn on Render. Verify minted credentials with a TURN tester, then a cellular + Wi‑Fi pair (`candidateType: relay` in `chrome://webrtc-internals`).
 
 ## Manual socket test
 

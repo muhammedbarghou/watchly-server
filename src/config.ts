@@ -9,6 +9,11 @@ function required(key: string): string {
   return value;
 }
 
+function optional(key: string): string | undefined {
+  const value = process.env[key]?.trim();
+  return value || undefined;
+}
+
 /** Prefer legacy service role; fall back to new Supabase secret key (`sb_secret_...`). */
 function resolveSupabaseSecretKey(): string {
   const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -25,4 +30,6 @@ export const config = {
   supabaseUrl: required('SUPABASE_URL'),
   supabaseServiceRoleKey: resolveSupabaseSecretKey(),
   corsOrigin: required('CORS_ORIGIN'),
+  twilioAccountSid: optional('TWILIO_ACCOUNT_SID'),
+  twilioAuthToken: optional('TWILIO_AUTH_TOKEN'),
 };

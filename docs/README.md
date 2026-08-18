@@ -1,6 +1,6 @@
 # Watchly realtime server
 
-Node/Express + Socket.io backend for Watchly watch parties. This process is the **authoritative** source of live room state (participants, playback, ephemeral chat) and relays WebRTC signaling for voice.
+Node/Express + Socket.io backend for Watchly watch parties. This process is the **authoritative** source of live room state (participants, playback, queue, ephemeral chat/reactions) and relays WebRTC signaling for voice.
 
 Durable data (accounts, room configs, friendships, bans) lives in Supabase Postgres. Live playback position and presence live only in this server’s memory.
 
@@ -28,8 +28,8 @@ Health check: `GET /health` → `{ "status": "ok" }`.
 | [protocol.md](./protocol.md) | Full Socket.io event catalog (the client API) |
 | [ops.md](./ops.md) | Env vars, Docker, deploy notes |
 | [modules/auth.md](./modules/auth.md) | JWT handshake, `socket.data` |
-| [modules/rooms.md](./modules/rooms.md) | Join/leave, admin, playback, in-memory state |
-| [modules/chat.md](./modules/chat.md) | Ephemeral text chat |
+| [modules/rooms.md](./modules/rooms.md) | Join/leave, admin, playback, queue, in-memory state |
+| [modules/chat.md](./modules/chat.md) | Ephemeral text chat and emoji reactions |
 | [modules/rtc.md](./modules/rtc.md) | WebRTC offer/answer/ICE relay + Twilio ICE config |
 
 Agent/dev invariants also live under `.cursor/rules/` (`realtime.mdc`, `data.mdc`). Those stay short; these docs explain behavior.
@@ -43,7 +43,7 @@ src/
   supabase.ts           Service-role Supabase client
   auth/                 Socket auth middleware
   rooms/                Room lifecycle, playback, moderation
-  chat/                 Chat broadcast
+  chat/                 Chat + reaction broadcast
   rtc/                  WebRTC signaling relay + ICE config minting
   util/                 Rate limiting
 scripts/

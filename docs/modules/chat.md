@@ -1,12 +1,12 @@
 # Module: chat
 
-**File:** `src/chat/chatHandlers.ts`
+**Files:** `src/chat/chatHandlers.ts`, `src/chat/reactionHandlers.ts`
 
 ## Purpose
 
-Ephemeral text chat inside a live room. Broadcast only — no Postgres writes, no history on rejoin.
+Ephemeral text chat and emoji reactions inside a live room. Broadcast only — no Postgres writes, no history on rejoin.
 
-## How it works
+## Chat
 
 1. Client emits `chat_message` with `{ text, roomUid? }`.
 2. Room is resolved from `socket.data.roomUid` or payload `roomUid`.
@@ -24,12 +24,22 @@ Ephemeral text chat inside a live room. Broadcast only — no Postgres writes, n
 }
 ```
 
+## Reactions
+
+1. Client emits `send_reaction` with `{ emoji }`.
+2. Sender must be a participant; emoji must be in `🔥 😂 ❤️ 👏 😮 😢`.
+3. Rate-limited (`REACTION_RATE_LIMIT` / `REACTION_RATE_WINDOW_MS` in `util/rateLimit.ts`): 1 per 500ms. Excess is silent-dropped — no `error`, no disconnect.
+4. Server emits `reaction_received` `{ userId, emoji, timestamp }` to the room.
+
+Reactions are overlay-only. They never appear in chat and vanish on refresh.
+
 ## What not to put here
 
-- Persistence / scrollback (explicitly out of scope for v1)
+- Persistence / scrollback (explicitly out of scope)
 - Moderation beyond “must be in room” (kicks/bans live in `rooms/`)
 - DMs or cross-room chat
+- Queue / playback (live in `rooms/`)
 
 ## Client notes
 
-Treat chat as fire-and-forget. After disconnect or room close, local UI history is the only record.
+Treat chat and reactions as fire-and-forget. After disconnect or room close, local UI history is the only record.

@@ -36,7 +36,7 @@ After connect, the socket has `userId` set server-side. Emit room events only af
 | `BANNED` | User is in `room_bans` for that room |
 | `ROOM_FULL` | At `max_participants` |
 | `ROOM_CLOSED` | Room status is closed / dissolved |
-| `RATE_LIMITED` | Too many join/request attempts |
+| `RATE_LIMITED` | Too many join/request attempts. In-room reaction/sync floods are silent-dropped instead. |
 
 ### Public participant
 
@@ -49,6 +49,7 @@ After connect, the socket has `userId` set server-side. Emit room events only af
   muted: boolean;
   mutedByAdmin: boolean;
   hasPlaybackControl: boolean; // true if playbackControl or role === 'admin'
+  hasQueueControl: boolean;    // true if queueControl or role === 'admin'
 }
 ```
 
@@ -66,6 +67,7 @@ After connect, the socket has `userId` set server-side. Emit room events only af
     positionMs: number;
     serverTime: number; // epoch ms when positionMs was anchored
   };
+  queue: Array<{ id: string; url: string }>; // upcoming only; empty on first join
 }
 ```
 
@@ -76,6 +78,7 @@ After connect, the socket has `userId` set server-side. Emit room events only af
   status: 'playing' | 'paused';
   positionMs: number;
   serverTime: number;
+  videoUrl?: string; // present when the current video changes (queue advance)
 }
 ```
 
@@ -97,8 +100,12 @@ While `playing`, clients estimate current position as
 | `approve_access` | optional | admin / creator |
 | `deny_access` | optional | admin / creator |
 | `playback_control` | yes | admin or granted playback |
-| `sync_ping` | — | no-op in v1 |
+| `sync_ping` | yes | participant (on-demand drift/buffer) |
 | `grant_playback_control` | yes | admin |
+| `grant_queue_control` | yes | admin |
+| `send_reaction` | yes | participant |
+| `queue_add` / `queue_remove` / `queue_reorder` | yes | admin or granted queue |
+| `video_ended` | yes | participant |
 | `mute_user` | yes | admin |
 | `self_mute` | yes | self |
 | `kick_user` | yes | admin |
@@ -121,8 +128,11 @@ While `playing`, clients estimate current position as
 | `room_invited` | invitee |
 | `access_approved` | requester |
 | `access_denied` | requester |
-| `playback_sync` | room (+ 5s heartbeat) |
+| `playback_sync` | room (+ 5s heartbeat); also the pinging socket on `sync_ping` |
 | `playback_control_granted` | room |
+| `queue_control_granted` | room |
+| `queue_state` | room |
+| `reaction_received` | room |
 | `user_muted` | room |
 | `user_kicked` / `user_banned` | target |
 | `admin_changed` | room |
@@ -269,21 +279,72 @@ Updates authoritative playback and broadcasts `playback_sync` to the room.
 
 ---
 
-### `sync_ping`
+### `sync_ping` → `playback_sync`
 
-**Payload:** `{ clientPositionMs: number }`  
+**Payload:** `{ clientPositionMs: number }`
 
-**v1:** ignored. Clients should use `playback_sync` heartbeats (every 5s) to correct drift.
+Participant only. Rate-limited to 1 / 500ms (silent drop). Server recomputes the authoritative position and emits `playback_sync` to **that socket only** — not the whole room. The 5s heartbeat remains the baseline.
+
+Clients should emit this when buffering or when local drift exceeds ~1.5s, not on a fixed interval.
 
 ---
 
 ### `grant_playback_control` → `playback_control_granted`
 
-**Payload:** `{ targetUserId: string; granted: boolean }`  
+**Payload:** `{ targetUserId: string; granted: boolean }`
 
-Admin only. No-op if target is admin.  
+Admin only. No-op if target is admin.
 
 **Emits:** `{ userId: string; granted: boolean }`
+
+---
+
+### `grant_queue_control` → `queue_control_granted`
+
+**Payload:** `{ targetUserId: string; granted: boolean }`
+
+Admin only. No-op if target is admin. Queue mutations default to admin; this flag lets a viewer add/remove/reorder and skip.
+
+**Emits:** `{ userId: string; granted: boolean }`
+
+---
+
+## Queue
+
+In-memory on `RoomState`. Upcoming items only; `videoUrl` is what is playing now. Cleared on server restart / empty room, same as live playback. Not written to Postgres (`rooms.video_url` stays the create-room URL).
+
+Cap: **20** items. URLs must be `http:` / `https:`.
+
+### `queue_add` → `queue_state`
+
+**Payload:** `{ url: string }`
+
+Admin or `queueControl`. Invalid URL / full queue → `FORBIDDEN` (in-room; does not disconnect).
+
+### `queue_remove` → `queue_state`
+
+**Payload:** `{ itemId: string }`
+
+### `queue_reorder` → `queue_state`
+
+**Payload:** `{ itemIds: string[] }` — must be a permutation of current upcoming ids.
+
+### `queue_state`
+
+**Broadcast:**
+
+```ts
+{
+  videoUrl: string;
+  queue: Array<{ id: string; url: string }>;
+}
+```
+
+### `video_ended` → `queue_state` + `playback_sync`
+
+**Payload:** none (`{}`)
+
+Any participant. If the queue is empty, ignored. Otherwise the server shifts the next item, sets `videoUrl`, resets playback to `{ status: 'playing', positionMs: 0 }`, and broadcasts `queue_state` then `playback_sync` **with `videoUrl`**. Advances are debounced (~2s) so every client’s ended event does not skip twice. Admin “Next” emits this same event.
 
 ---
 
@@ -359,6 +420,24 @@ Not persisted. Lost on leave/restart/room close.
 
 ---
 
+## Reactions
+
+Ephemeral overlay only — not chat, not stored.
+
+### `send_reaction` → `reaction_received`
+
+**Client payload:** `{ emoji: string }`
+
+Allowlist: `🔥 😂 ❤️ 👏 😮 😢`. Unknown emoji ignored. Rate-limited to **1 / 500ms** per user per room; excess is **silent-dropped** (no `error`, no disconnect).
+
+**Server broadcast to room:**
+
+```ts
+{ userId: string; emoji: string; timestamp: number }
+```
+
+---
+
 ## WebRTC signaling
 
 All three relay events share the same pattern: sender must be in a room; payload must include `targetUserId` of another participant; server forwards to that participant’s socket and adds `fromUserId`.
@@ -414,6 +493,6 @@ No media flows through this server — signaling only.
 Every **5 seconds**, for each non-empty in-memory room:
 
 1. If status is `playing`, advance `positionMs` / `serverTime` via `computePlaybackPosition`
-2. Emit `playback_sync` to the room
+2. Emit `playback_sync` to the room (without `videoUrl`)
 
-Clients should treat this as the sync source of truth for drift correction.
+Clients should treat this as the baseline sync source of truth. `sync_ping` is an on-demand supplement when a client is buffering or has drifted.

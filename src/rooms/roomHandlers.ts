@@ -1,5 +1,6 @@
 import { Server, Socket } from 'socket.io';
 import bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
 import { supabase } from '../supabase';
 import { SocketData } from '../auth/socketTypes';
 import { getSocketIdForUser } from './socketRegistry';
@@ -19,6 +20,7 @@ import {
   computePlaybackPosition,
   ErrorCodes,
   Participant,
+  QueueItem,
   RoomError,
   RoomState,
   toPublicParticipant,
@@ -29,7 +31,12 @@ import {
   checkRateLimit,
   JOIN_RATE_LIMIT,
   JOIN_RATE_WINDOW_MS,
+  SYNC_PING_RATE_LIMIT,
+  SYNC_PING_RATE_WINDOW_MS,
 } from '../util/rateLimit';
+
+const QUEUE_MAX_ITEMS = 20;
+const QUEUE_ADVANCE_COOLDOWN_MS = 2_000;
 
 type DbRoom = {
   id: string;
@@ -78,12 +85,78 @@ function requireAdmin(socket: Socket, room: RoomState): Participant | null {
   return participant;
 }
 
+function requireQueueMutator(socket: Socket, room: RoomState): Participant | null {
+  const participant = room.participants.get(getUserId(socket));
+  if (!participant || (participant.role !== 'admin' && !participant.queueControl)) {
+    emitError(socket, ErrorCodes.FORBIDDEN, 'You do not have queue control.');
+    return null;
+  }
+  return participant;
+}
+
+function isValidHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function newQueueItemId(): string {
+  return `q-${Date.now()}-${randomBytes(3).toString('hex')}`;
+}
+
+function emitQueueState(io: Server, room: RoomState): void {
+  io.to(room.roomUid).emit('queue_state', {
+    videoUrl: room.videoUrl,
+    queue: room.queue,
+  });
+}
+
+function emitPlaybackSync(
+  io: Server,
+  room: RoomState,
+  options?: { includeVideoUrl?: boolean; toSocket?: Socket }
+): void {
+  const payload = {
+    status: room.playback.status,
+    positionMs: room.playback.positionMs,
+    serverTime: room.playback.serverTime,
+    ...(options?.includeVideoUrl ? { videoUrl: room.videoUrl } : {}),
+  };
+  if (options?.toSocket) {
+    options.toSocket.emit('playback_sync', payload);
+    return;
+  }
+  io.to(room.roomUid).emit('playback_sync', payload);
+}
+
+function advanceQueue(io: Server, room: RoomState): boolean {
+  if (room.queue.length === 0) return false;
+  const now = Date.now();
+  if (now - room.lastQueueAdvanceAt < QUEUE_ADVANCE_COOLDOWN_MS) return false;
+
+  const next = room.queue.shift() as QueueItem;
+  room.videoUrl = next.url;
+  room.lastQueueAdvanceAt = now;
+  room.playback = {
+    status: 'playing',
+    positionMs: 0,
+    serverTime: now,
+  };
+  emitQueueState(io, room);
+  emitPlaybackSync(io, room, { includeVideoUrl: true });
+  return true;
+}
+
 function promoteFallbackAdmin(room: RoomState): Participant | null {
   const remaining = [...room.participants.values()];
   if (remaining.length === 0) return null;
   const longestPresent = remaining.sort((a, b) => a.joinedAt - b.joinedAt)[0];
   longestPresent.role = 'admin';
   longestPresent.playbackControl = true;
+  longestPresent.queueControl = true;
   room.adminId = longestPresent.userId;
   return longestPresent;
 }
@@ -110,6 +183,55 @@ async function fetchDbUser(userId: string): Promise<DbUser | null> {
 
   if (error || !data) return null;
   return data as DbUser;
+}
+
+type NotificationType = 'room_invite' | 'access_approved' | 'access_denied';
+
+async function notifyUser(
+  userId: string,
+  type: NotificationType,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const { error } = await supabase.from('notifications').insert({
+    user_id: userId,
+    type,
+    payload,
+  });
+  if (error) {
+    console.error('[notifications] insert failed', error);
+  }
+}
+
+async function recordRoomHistoryJoin(userId: string, dbRoomId: string): Promise<void> {
+  const { error } = await supabase.from('room_history').insert({
+    user_id: userId,
+    room_id: dbRoomId,
+  });
+  if (error) console.error('[room_history] join insert failed', error);
+}
+
+async function recordRoomHistoryLeave(userId: string, dbRoomId: string): Promise<void> {
+  const { data, error: selectError } = await supabase
+    .from('room_history')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('room_id', dbRoomId)
+    .is('left_at', null)
+    .order('joined_at', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  if (selectError) {
+    console.error('[room_history] leave lookup failed', selectError);
+    return;
+  }
+  if (!data) return;
+
+  const { error } = await supabase
+    .from('room_history')
+    .update({ left_at: new Date().toISOString() })
+    .eq('id', data.id);
+  if (error) console.error('[room_history] leave update failed', error);
 }
 
 async function isBanned(dbRoomId: string, userId: string): Promise<boolean> {
@@ -141,6 +263,7 @@ async function closeDbRoom(roomUid: string): Promise<void> {
 function dissolveRoom(io: Server, room: RoomState, exceptUserId?: string): void {
   for (const participant of room.participants.values()) {
     if (exceptUserId && participant.userId === exceptUserId) continue;
+    void recordRoomHistoryLeave(participant.userId, room.dbRoomId);
     const targetSocket = io.sockets.sockets.get(participant.socketId);
     if (targetSocket) {
       emitError(targetSocket, ErrorCodes.ROOM_CLOSED, 'This room is closed.');
@@ -198,6 +321,8 @@ function removeParticipant(io: Server, socket: Socket): void {
     }
   }
 
+  void recordRoomHistoryLeave(userId, room.dbRoomId);
+
   const wasAdmin = room.adminId === userId;
   const wasCreator = room.createdBy === userId;
   room.participants.delete(userId);
@@ -235,6 +360,8 @@ async function forceRemoveUser(
 ): Promise<void> {
   const target = room.participants.get(targetUserId);
   if (!target) return;
+
+  void recordRoomHistoryLeave(targetUserId, room.dbRoomId);
 
   const targetSocket = io.sockets.sockets.get(target.socketId);
   if (targetSocket) {
@@ -347,6 +474,8 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
           serverTime: Date.now(),
         },
         participants: new Map(),
+        queue: [],
+        lastQueueAdvanceAt: 0,
       };
       setRoom(roomUid, room);
     }
@@ -358,6 +487,9 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
     const isCreatorAdmin = userId === dbRoom.created_by;
     const existing = room.participants.get(userId);
+    if (!existing) {
+      void recordRoomHistoryJoin(userId, dbRoom.id);
+    }
     const participant: Participant = {
       userId,
       username: dbUser.username,
@@ -367,6 +499,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         isCreatorAdmin || room.adminId === userId
           ? true
           : existing?.playbackControl ?? false,
+      queueControl:
+        isCreatorAdmin || room.adminId === userId
+          ? true
+          : existing?.queueControl ?? false,
       muted: existing?.muted ?? false,
       mutedByAdmin: existing?.mutedByAdmin ?? false,
       socketId: socket.id,
@@ -377,6 +513,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     if (isCreatorAdmin) {
       participant.role = 'admin';
       participant.playbackControl = true;
+      participant.queueControl = true;
       room.adminId = userId;
     }
 
@@ -532,6 +669,13 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         ? null
         : await fetchDbUser(inviterId);
 
+      void notifyUser(targetUserId, 'room_invite', {
+        roomUid,
+        roomName: room?.name ?? dbRoom.name,
+        fromUserId: inviterId,
+        fromUsername: inviterParticipant?.username ?? inviterProfile?.username,
+      });
+
       const targetSocketId = getSocketIdForUser(targetUserId);
       if (targetSocketId) {
         io.to(targetSocketId).emit('room_invited', {
@@ -572,6 +716,8 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       removePendingRequest(roomUid, targetUserId);
       addPendingApproval(roomUid, targetUserId);
 
+      void notifyUser(targetUserId, 'access_approved', { roomUid });
+
       const targetSocketId = getSocketIdForUser(targetUserId);
       if (targetSocketId) {
         io.to(targetSocketId).emit('access_approved', { roomUid });
@@ -602,6 +748,8 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
 
       removePendingRequest(roomUid, targetUserId);
+
+      void notifyUser(targetUserId, 'access_denied', { roomUid });
 
       const targetSocketId = getSocketIdForUser(targetUserId);
       if (targetSocketId) {
@@ -650,7 +798,28 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
   );
 
   socket.on('sync_ping', (_payload: { clientPositionMs: number }) => {
-    // v1: no-op — clients reconcile via playback_sync heartbeats
+    const roomUid = getRoomUid(socket);
+    if (!roomUid) return;
+    const room = getRoom(roomUid);
+    if (!room) return;
+    if (!room.participants.get(getUserId(socket))) return;
+
+    const rateKey = `sync:${getUserId(socket)}:${roomUid}`;
+    if (!checkRateLimit(rateKey, SYNC_PING_RATE_LIMIT, SYNC_PING_RATE_WINDOW_MS)) {
+      return;
+    }
+
+    const now = Date.now();
+    const positionMs = computePlaybackPosition(room.playback, now);
+    if (room.playback.status === 'playing') {
+      room.playback = {
+        status: 'playing',
+        positionMs,
+        serverTime: now,
+      };
+    }
+
+    emitPlaybackSync(io, room, { toSocket: socket });
   });
 
   socket.on(
@@ -673,6 +842,96 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       });
     }
   );
+
+  socket.on(
+    'grant_queue_control',
+    (payload: { targetUserId: string; granted: boolean }) => {
+      const roomUid = getRoomUid(socket);
+      if (!roomUid) return;
+      const room = getRoom(roomUid);
+      if (!room) return;
+      if (!requireAdmin(socket, room)) return;
+
+      const target = room.participants.get(payload.targetUserId);
+      if (!target) return;
+      if (target.role === 'admin') return;
+
+      target.queueControl = Boolean(payload.granted);
+      io.to(roomUid).emit('queue_control_granted', {
+        userId: target.userId,
+        granted: target.queueControl,
+      });
+    }
+  );
+
+  socket.on('queue_add', (payload: { url?: string }) => {
+    const roomUid = getRoomUid(socket);
+    if (!roomUid) return;
+    const room = getRoom(roomUid);
+    if (!room) return;
+    if (!requireQueueMutator(socket, room)) return;
+
+    const url = (payload?.url ?? '').trim();
+    if (!url || !isValidHttpUrl(url)) {
+      emitError(socket, ErrorCodes.FORBIDDEN, 'Enter a valid http(s) URL.');
+      return;
+    }
+    if (room.queue.length >= QUEUE_MAX_ITEMS) {
+      emitError(socket, ErrorCodes.FORBIDDEN, 'Queue is full.');
+      return;
+    }
+
+    room.queue.push({ id: newQueueItemId(), url });
+    emitQueueState(io, room);
+  });
+
+  socket.on('queue_remove', (payload: { itemId?: string }) => {
+    const roomUid = getRoomUid(socket);
+    if (!roomUid) return;
+    const room = getRoom(roomUid);
+    if (!room) return;
+    if (!requireQueueMutator(socket, room)) return;
+
+    const itemId = payload?.itemId;
+    if (!itemId) return;
+    const nextQueue = room.queue.filter((item) => item.id !== itemId);
+    if (nextQueue.length === room.queue.length) return;
+    room.queue = nextQueue;
+    emitQueueState(io, room);
+  });
+
+  socket.on('queue_reorder', (payload: { itemIds?: string[] }) => {
+    const roomUid = getRoomUid(socket);
+    if (!roomUid) return;
+    const room = getRoom(roomUid);
+    if (!room) return;
+    if (!requireQueueMutator(socket, room)) return;
+
+    const itemIds = payload?.itemIds;
+    if (!Array.isArray(itemIds) || itemIds.length !== room.queue.length) return;
+
+    const byId = new Map(room.queue.map((item) => [item.id, item]));
+    const reordered: QueueItem[] = [];
+    for (const id of itemIds) {
+      const item = byId.get(id);
+      if (!item) return;
+      reordered.push(item);
+      byId.delete(id);
+    }
+    if (byId.size !== 0) return;
+
+    room.queue = reordered;
+    emitQueueState(io, room);
+  });
+
+  socket.on('video_ended', () => {
+    const roomUid = getRoomUid(socket);
+    if (!roomUid) return;
+    const room = getRoom(roomUid);
+    if (!room) return;
+    if (!room.participants.get(getUserId(socket))) return;
+    advanceQueue(io, room);
+  });
 
   socket.on(
     'mute_user',
@@ -761,11 +1020,12 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     if (!target) return;
 
     admin.role = 'viewer';
-    // Keep previous admin's playbackControl as-is unless we clear it — clear for clarity
     admin.playbackControl = false;
+    admin.queueControl = false;
 
     target.role = 'admin';
     target.playbackControl = true;
+    target.queueControl = true;
     room.adminId = target.userId;
 
     io.to(roomUid).emit('admin_changed', { newAdminId: target.userId });

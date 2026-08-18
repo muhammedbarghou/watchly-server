@@ -94,7 +94,9 @@ Authoritative clock:
 
 On play/pause/seek (admin or granted playback control), server updates state and emits `playback_sync` to the room.
 
-Every **5s**, a process-wide heartbeat recomputes positions for non-empty rooms and re-emits `playback_sync`. Clients should reconcile drift against heartbeats; `sync_ping` is a no-op in v1.
+Every **5s**, a process-wide heartbeat recomputes positions for non-empty rooms and re-emits `playback_sync`. Clients that are buffering or drifted >~1.5s emit `sync_ping`; the server replies with an immediate `playback_sync` to that socket only.
+
+The in-memory **video queue** (`RoomState.queue`) holds upcoming URLs. `video_ended` (or admin Next) advances it server-side and broadcasts `queue_state` plus `playback_sync` with the new `videoUrl`. Queue is not persisted.
 
 ## Moderation & admin
 
@@ -106,6 +108,7 @@ Every **5s**, a process-wide heartbeat recomputes positions for non-empty rooms 
 ## Chat & voice
 
 - Chat: broadcast-only, capped at 2000 chars, never written to Postgres ([modules/chat.md](./modules/chat.md)).
+- Reactions: allowlisted emoji relay (`send_reaction` → `reaction_received`), rate-limited 1/500ms, overlay-only.
 - Voice: mesh WebRTC; this server relays `rtc_offer` / `rtc_answer` / `rtc_ice_candidate` and, after join, mints `rtc_ice_config` (Twilio NTS or STUN-only fallback). Media never transits this process ([modules/rtc.md](./modules/rtc.md)).
 
 ## Security notes

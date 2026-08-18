@@ -6,6 +6,7 @@ import { config } from './config';
 import { verifySocket } from './auth/verifySocket';
 import { registerRoomHandlers } from './rooms/roomHandlers';
 import { registerChatHandlers } from './chat/chatHandlers';
+import { registerReactionHandlers } from './chat/reactionHandlers';
 import { registerSignalingHandlers } from './rtc/signalingHandlers';
 
 const app = express();
@@ -22,6 +23,7 @@ io.use(verifySocket);
 io.on('connection', (socket) => {
   registerRoomHandlers(io, socket);
   registerChatHandlers(io, socket);
+  registerReactionHandlers(io, socket);
   registerSignalingHandlers(io, socket);
 });
 

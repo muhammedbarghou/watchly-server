@@ -8,10 +8,16 @@ export interface Participant {
   avatarUrl: string | null;
   role: Role;
   playbackControl: boolean;
+  queueControl: boolean;
   muted: boolean;
   mutedByAdmin: boolean;
   socketId: string;
   joinedAt: number;
+}
+
+export interface QueueItem {
+  id: string;
+  url: string;
 }
 
 export interface PlaybackState {
@@ -31,6 +37,10 @@ export interface RoomState {
   isPrivate: boolean;
   playback: PlaybackState;
   participants: Map<string, Participant>;
+  /** Upcoming videos only — current source is `videoUrl`. */
+  queue: QueueItem[];
+  /** Used to debounce `video_ended` from every client. */
+  lastQueueAdvanceAt: number;
 }
 
 /** Frontend-facing participant shape */
@@ -42,6 +52,7 @@ export interface PublicParticipant {
   muted: boolean;
   mutedByAdmin: boolean;
   hasPlaybackControl: boolean;
+  hasQueueControl: boolean;
 }
 
 export interface PublicRoomState {
@@ -51,6 +62,7 @@ export interface PublicRoomState {
   adminId: string;
   participants: PublicParticipant[];
   playbackState: PlaybackState;
+  queue: QueueItem[];
 }
 
 export interface RoomError {
@@ -77,6 +89,7 @@ export function toPublicParticipant(p: Participant): PublicParticipant {
     muted: p.muted,
     mutedByAdmin: p.mutedByAdmin,
     hasPlaybackControl: p.playbackControl || p.role === 'admin',
+    hasQueueControl: p.queueControl || p.role === 'admin',
   };
 }
 
@@ -88,6 +101,7 @@ export function toPublicRoomState(room: RoomState): PublicRoomState {
     adminId: room.adminId,
     participants: [...room.participants.values()].map(toPublicParticipant),
     playbackState: { ...room.playback },
+    queue: room.queue.map((item) => ({ ...item })),
   };
 }
 

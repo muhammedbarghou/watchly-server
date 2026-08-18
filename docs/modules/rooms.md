@@ -11,7 +11,7 @@
 
 ## Purpose
 
-Own live watch-party state: who is in the room, who is admin, playback clock, mute flags, and access (password / invite / approve). Persist only durable side effects to Supabase (close room, bans).
+Own live watch-party state: who is in the room, who is admin, playback clock, in-memory video queue, mute flags, and access (password / invite / approve). Persist only durable side effects to Supabase (close room, bans).
 
 ## In-memory model (`roomState.ts`)
 
@@ -25,8 +25,9 @@ Own live watch-party state: who is in the room, who is admin, playback clock, mu
 
 ## Core types (`types.ts`)
 
-- **`RoomState`** — full server state including `dbRoomId`, `createdBy`, `participants` Map, `playback`
-- **`Participant`** — role, mute flags, `playbackControl`, `socketId`, `joinedAt`
+- **`RoomState`** — full server state including `dbRoomId`, `createdBy`, `participants` Map, `playback`, upcoming `queue`, `lastQueueAdvanceAt`
+- **`Participant`** — role, mute flags, `playbackControl`, `queueControl`, `socketId`, `joinedAt`
+- **`QueueItem`** — `{ id, url }` upcoming videos (current source is `videoUrl`)
 - **`toPublicRoomState` / `toPublicParticipant`** — what clients receive
 - **`computePlaybackPosition`** — advances position while `playing`
 - **`ErrorCodes`** — stable string codes on `error` events
@@ -40,6 +41,8 @@ Registered via `registerRoomHandlers(io, socket)` on each connection. Starts a *
 | Helper | Behavior |
 |---|---|
 | `requireAdmin` | Emits `FORBIDDEN` if not admin |
+| `requireQueueMutator` | Admin or `queueControl` |
+| `advanceQueue` | Shift next item, reset playback, broadcast `queue_state` + `playback_sync` |
 | `promoteFallbackAdmin` | Longest-present participant → admin |
 | `fetchDbRoom` / `fetchDbUser` / `isBanned` | Supabase reads |
 | `closeDbRoom` | Sets `rooms.status = 'closed'` if currently `active` |
@@ -51,8 +54,9 @@ Registered via `registerRoomHandlers(io, socket)` on each connection. Starts a *
 
 1. **Join/leave** — `join_room`, `leave_room`, `disconnect`
 2. **Access** — `request_access`, `invite_to_room`, `approve_access`, `deny_access`
-3. **Playback** — `playback_control`, `sync_ping` (noop), `grant_playback_control`
-4. **Moderation** — `mute_user`, `self_mute`, `kick_user`, `ban_user`, `transfer_admin`
+3. **Playback** — `playback_control`, `sync_ping` (immediate per-socket `playback_sync`), `grant_playback_control`
+4. **Queue** — `queue_add`, `queue_remove`, `queue_reorder`, `video_ended`, `grant_queue_control`
+5. **Moderation** — `mute_user`, `self_mute`, `kick_user`, `ban_user`, `transfer_admin`
 
 Full payloads and emits: [../protocol.md](../protocol.md).
 
@@ -77,9 +81,10 @@ Stale sockets (reconnect replaced `socketId`) are ignored so an old disconnect d
 
 ## What not to put here
 
-- Chat message formatting (see `chat/`)
+- Chat message formatting or emoji reactions (see `chat/`)
 - WebRTC SDP handling beyond admin/membership (see `rtc/` — rooms only supply membership)
 - Creating rooms in Postgres (frontend / other API owns room creation; this module only reads and closes)
+- Persisting the live queue or current `videoUrl` — both die with in-memory room state
 
 ## Postgres tables touched
 

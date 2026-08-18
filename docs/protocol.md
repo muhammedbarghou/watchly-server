@@ -16,7 +16,7 @@ io(SERVER_URL, {
 | Failure | Connection rejected (`Missing auth token` / `Invalid or expired token`) |
 | HTTP | Only `GET /health` besides the Socket.io endpoint |
 
-After connect, the socket has `userId` set server-side. Emit room events only after a successful `join_room` unless noted (e.g. `request_access`, `invite_to_room` before join).
+After connect, the socket has `userId` set server-side. Emit room events only after a successful `join_room` unless noted (e.g. `request_access`, `invite_to_room`, `get_public_room_counts` before join).
 
 ---
 
@@ -158,7 +158,7 @@ While `playing`, clients estimate current position as
 
 1. Rate limit: 10 attempts / 60s per `userId` + `roomUid`
 2. Load room from Postgres; reject if missing, closed, or banned
-3. Private room: password bcrypt-check **or** consume one-shot pending approval (invite/approve)
+3. Public rooms skip password and approval. Other private rooms: password bcrypt-check **or** consume one-shot pending approval (invite/approve)
 4. Capacity check; load user profile from `users`
 5. Leave previous room if switching
 6. Create in-memory room on first join (admin = creator, playback paused at 0)
@@ -169,6 +169,7 @@ While `playing`, clients estimate current position as
 - To joiner: `room_state` (full public state)
 - To joiner: `rtc_ice_config` (STUN/TURN `iceServers`; see WebRTC section)
 - To others: `user_joined` `{ user: PublicParticipant }`
+- To all connected clients, if the room is public: `public_room_count` `{ roomUid, participantCount }`
 - On failure: `error`
 
 Creator reconnect restores them as admin.
@@ -196,11 +197,29 @@ Same cleanup as `leave_room`:
 
 ---
 
+### `get_public_room_counts` → `public_room_counts`
+
+**Direction:** client → server (authenticated; no room join required)
+
+**Payload:** none
+
+Returns live participant counts for in-memory public rooms.
+
+**Emits to caller:**
+
+```ts
+{ rooms: Array<{ roomUid: string; participantCount: number }> }
+```
+
+Count updates also broadcast as `public_room_count` `{ roomUid, participantCount }` on join, leave, kick, ban, and room close (`participantCount: 0`).
+
+---
+
 ### `request_access` → `access_requested` / `error`
 
 **Payload:** `{ roomUid: string }`  
 
-For users who want in without (or before) password; notifies admin.
+For users who want in without (or before) password; notifies admin. Rejected with `FORBIDDEN` for public rooms.
 
 **Emits to admin socket:**
 

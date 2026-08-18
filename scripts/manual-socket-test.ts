@@ -9,7 +9,8 @@
  *
  * Optional:
  *   SERVER_URL=http://localhost:4000
- *   TEST_PASSWORD=...   # for private rooms
+ *   TEST_PASSWORD=...            # for private rooms
+ *   TEST_PUBLIC_ROOM_UID=...     # public open-join + access-request rejection
  */
 import { io, Socket } from 'socket.io-client';
 
@@ -18,6 +19,7 @@ const TOKEN_A = process.env.TEST_TOKEN_A;
 const TOKEN_B = process.env.TEST_TOKEN_B;
 const ROOM_UID = process.env.TEST_ROOM_UID;
 const PASSWORD = process.env.TEST_PASSWORD;
+const PUBLIC_ROOM_UID = process.env.TEST_PUBLIC_ROOM_UID;
 
 function fail(msg: string): never {
   console.error(`FAIL: ${msg}`);
@@ -146,7 +148,76 @@ async function main(): Promise<void> {
 
   a.close();
   b.close();
-  console.log('PASS');
+
+  if (PUBLIC_ROOM_UID) {
+    console.log('9) Public room open join, counts, and access-request rejection');
+    const pubA = await connect(TOKEN_A, 'A-public');
+    const pubB = await connect(TOKEN_B, 'B-public');
+
+    const pubCountOnB = once<{ roomUid: string; participantCount: number }>(
+      pubB,
+      'public_room_count'
+    );
+    const pubState = once<{ participants: unknown[] }>(pubA, 'room_state');
+    pubA.emit('join_room', { roomUid: PUBLIC_ROOM_UID });
+    await pubState;
+    const countUpdate = await pubCountOnB;
+    if (countUpdate.roomUid !== PUBLIC_ROOM_UID) {
+      fail(`public_room_count uid mismatch: ${countUpdate.roomUid}`);
+    }
+    if (countUpdate.participantCount < 1) {
+      fail('public_room_count expected at least 1 participant');
+    }
+    console.log(`   public_room_count=${countUpdate.participantCount}`);
+
+    const snapshot = once<{ rooms: { roomUid: string; participantCount: number }[] }>(
+      pubB,
+      'public_room_counts'
+    );
+    pubB.emit('get_public_room_counts', {});
+    const counts = await snapshot;
+    const listed = counts.rooms.find((room) => room.roomUid === PUBLIC_ROOM_UID);
+    if (!listed) fail('public room missing from get_public_room_counts snapshot');
+    console.log(`   snapshot count=${listed.participantCount}`);
+
+    const forbiddenAccess = once<{ code: string }>(pubB, 'error');
+    pubB.emit('request_access', { roomUid: PUBLIC_ROOM_UID });
+    const accessErr = await forbiddenAccess;
+    if (accessErr.code !== 'FORBIDDEN') {
+      fail(`expected FORBIDDEN on public request_access, got ${accessErr.code}`);
+    }
+    console.log('   public request_access FORBIDDEN');
+
+    pubB.emit('join_room', { roomUid: PUBLIC_ROOM_UID });
+    await once(pubB, 'room_state');
+    console.log('   B joined public room without password');
+
+    pubA.close();
+    pubB.close();
+  } else {
+    console.log('9) Skip public-room checks (set TEST_PUBLIC_ROOM_UID to enable)');
+  }
+
+  console.log('10) Join rate limit');
+  {
+    const limiter = await connect(TOKEN_A, 'A-rate');
+    const fakeUid = `rate${Date.now().toString(36).slice(-6)}`;
+    let limited = false;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const errPromise = once<{ code: string }>(limiter, 'error', 3_000).catch(() => null);
+      limiter.emit('join_room', { roomUid: fakeUid });
+      const err = await errPromise;
+      if (err?.code === 'RATE_LIMITED') {
+        limited = true;
+        break;
+      }
+    }
+    limiter.close();
+    if (!limited) fail('expected RATE_LIMITED after repeated join_room attempts');
+    console.log('   RATE_LIMITED ok');
+  }
+
+  console.log('PASS (ROOM_FULL and BANNED reuse the same join_room gates for public rooms)');
   process.exit(0);
 }
 

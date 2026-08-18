@@ -35,6 +35,24 @@ export function getAllRooms(): IterableIterator<RoomState> {
   return rooms.values();
 }
 
+export type PublicRoomCount = {
+  roomUid: string;
+  participantCount: number;
+};
+
+export function getPublicRoomCounts(): PublicRoomCount[] {
+  const result: PublicRoomCount[] = [];
+  for (const room of rooms.values()) {
+    if (room.visibility === 'public') {
+      result.push({
+        roomUid: room.roomUid,
+        participantCount: room.participants.size,
+      });
+    }
+  }
+  return result;
+}
+
 export function addPendingRequest(roomUid: string, userId: string): void {
   let set = pendingRequests.get(roomUid);
   if (!set) {

@@ -2,6 +2,8 @@ export type Role = 'admin' | 'moderator' | 'viewer';
 
 export type PlaybackStatus = 'playing' | 'paused';
 
+export type RoomVisibility = 'private' | 'friends' | 'public';
+
 export interface Participant {
   userId: string;
   username: string;
@@ -35,6 +37,7 @@ export interface RoomState {
   videoUrl: string;
   maxParticipants: number;
   isPrivate: boolean;
+  visibility: RoomVisibility;
   playback: PlaybackState;
   participants: Map<string, Participant>;
   /** Upcoming videos only — current source is `videoUrl`. */

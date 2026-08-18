@@ -11,6 +11,7 @@ import {
   deleteRoom,
   findRoomBySocketId,
   getAllRooms,
+  getPublicRoomCounts,
   getRoom,
   hasPendingApproval,
   removePendingRequest,
@@ -23,6 +24,7 @@ import {
   QueueItem,
   RoomError,
   RoomState,
+  RoomVisibility,
   toPublicParticipant,
   toPublicRoomState,
 } from './types';
@@ -46,6 +48,7 @@ type DbRoom = {
   video_url: string;
   password_hash: string | null;
   is_private: boolean;
+  visibility: RoomVisibility;
   status: string;
   max_participants: number;
 };
@@ -57,6 +60,26 @@ type DbUser = {
 };
 
 let heartbeatStarted = false;
+
+function broadcastPublicRoomCount(io: Server, room: RoomState): void {
+  if (room.visibility !== 'public') return;
+  io.emit('public_room_count', {
+    roomUid: room.roomUid,
+    participantCount: room.participants.size,
+  });
+}
+
+function broadcastPublicRoomClosed(
+  io: Server,
+  roomUid: string,
+  visibility: RoomVisibility
+): void {
+  if (visibility !== 'public') return;
+  io.emit('public_room_count', {
+    roomUid,
+    participantCount: 0,
+  });
+}
 
 function emitError(socket: Socket, code: string, message: string): void {
   const payload: RoomError = { code, message };
@@ -165,13 +188,21 @@ async function fetchDbRoom(roomUid: string): Promise<DbRoom | null> {
   const { data, error } = await supabase
     .from('rooms')
     .select(
-      'id, uid, name, created_by, video_url, password_hash, is_private, status, max_participants'
+      'id, uid, name, created_by, video_url, password_hash, is_private, visibility, status, max_participants'
     )
     .eq('uid', roomUid)
     .maybeSingle();
 
   if (error || !data) return null;
-  return data as DbRoom;
+  const row = data as DbRoom;
+  if (
+    row.visibility !== 'public' &&
+    row.visibility !== 'friends' &&
+    row.visibility !== 'private'
+  ) {
+    row.visibility = row.is_private ? 'private' : 'friends';
+  }
+  return row;
 }
 
 async function fetchDbUser(userId: string): Promise<DbUser | null> {
@@ -272,6 +303,7 @@ function dissolveRoom(io: Server, room: RoomState, exceptUserId?: string): void 
     }
   }
   deleteRoom(room.roomUid);
+  broadcastPublicRoomClosed(io, room.roomUid, room.visibility);
 }
 
 function ensureHeartbeat(io: Server): void {
@@ -330,8 +362,10 @@ function removeParticipant(io: Server, socket: Socket): void {
   setRoomUid(socket, undefined);
 
   if (room.participants.size === 0) {
+    const visibility = room.visibility;
     deleteRoom(roomUid);
     void closeDbRoom(roomUid);
+    broadcastPublicRoomClosed(io, roomUid, visibility);
     return;
   }
 
@@ -350,6 +384,7 @@ function removeParticipant(io: Server, socket: Socket): void {
   }
 
   io.to(roomUid).emit('user_left', { userId });
+  broadcastPublicRoomCount(io, room);
 }
 
 async function forceRemoveUser(
@@ -376,8 +411,14 @@ async function forceRemoveUser(
   io.to(room.roomUid).emit('user_left', { userId: targetUserId });
 
   if (room.participants.size === 0) {
+    const visibility = room.visibility;
+    const roomUid = room.roomUid;
     deleteRoom(room.roomUid);
+    broadcastPublicRoomClosed(io, roomUid, visibility);
+    return;
   }
+
+  broadcastPublicRoomCount(io, room);
 }
 
 export function registerRoomHandlers(io: Server, socket: Socket): void {
@@ -416,7 +457,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     let room = getRoom(roomUid);
     const alreadyInRoom = room?.participants.has(userId) ?? false;
 
-    if (dbRoom.is_private && !alreadyInRoom) {
+    if (dbRoom.visibility !== 'public' && dbRoom.is_private && !alreadyInRoom) {
       const approved = hasPendingApproval(roomUid, userId);
       if (approved) {
         consumePendingApproval(roomUid, userId);
@@ -468,6 +509,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         videoUrl: dbRoom.video_url,
         maxParticipants: dbRoom.max_participants,
         isPrivate: dbRoom.is_private,
+        visibility: dbRoom.visibility,
         playback: {
           status: 'paused',
           positionMs: 0,
@@ -524,6 +566,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
     socket.emit('room_state', toPublicRoomState(room));
     socket.to(roomUid).emit('user_joined', { user: toPublicParticipant(participant) });
+    broadcastPublicRoomCount(io, room);
     void getIceConfig()
       .then((iceConfig) => {
         socket.emit('rtc_ice_config', iceConfig);
@@ -539,6 +582,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
   socket.on('disconnect', () => {
     removeParticipant(io, socket);
+  });
+
+  socket.on('get_public_room_counts', () => {
+    socket.emit('public_room_counts', { rooms: getPublicRoomCounts() });
   });
 
   socket.on('request_access', async (payload: { roomUid: string }) => {
@@ -562,6 +609,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     }
     if (dbRoom.status === 'closed') {
       emitError(socket, ErrorCodes.ROOM_CLOSED, 'This room is closed.');
+      return;
+    }
+    if (dbRoom.visibility === 'public') {
+      emitError(socket, ErrorCodes.FORBIDDEN, 'Public rooms do not require access requests.');
       return;
     }
     if (await isBanned(dbRoom.id, userId)) {
@@ -701,6 +752,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       const room = getRoom(roomUid);
       if (room) {
         if (!requireAdmin(socket, room)) return;
+        if (room.visibility === 'public') {
+          emitError(socket, ErrorCodes.FORBIDDEN, 'Public rooms do not require access approval.');
+          return;
+        }
       } else {
         const dbRoom = await fetchDbRoom(roomUid);
         if (!dbRoom) {
@@ -709,6 +764,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         }
         if (dbRoom.created_by !== getUserId(socket)) {
           emitError(socket, ErrorCodes.FORBIDDEN, 'Only the room admin can perform this action.');
+          return;
+        }
+        if (dbRoom.visibility === 'public') {
+          emitError(socket, ErrorCodes.FORBIDDEN, 'Public rooms do not require access approval.');
           return;
         }
       }
@@ -735,6 +794,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       const room = getRoom(roomUid);
       if (room) {
         if (!requireAdmin(socket, room)) return;
+        if (room.visibility === 'public') {
+          emitError(socket, ErrorCodes.FORBIDDEN, 'Public rooms do not require access approval.');
+          return;
+        }
       } else {
         const dbRoom = await fetchDbRoom(roomUid);
         if (!dbRoom) {
@@ -743,6 +806,10 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         }
         if (dbRoom.created_by !== getUserId(socket)) {
           emitError(socket, ErrorCodes.FORBIDDEN, 'Only the room admin can perform this action.');
+          return;
+        }
+        if (dbRoom.visibility === 'public') {
+          emitError(socket, ErrorCodes.FORBIDDEN, 'Public rooms do not require access approval.');
           return;
         }
       }

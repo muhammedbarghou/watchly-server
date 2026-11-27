@@ -330,7 +330,7 @@ function ensureHeartbeat(io: Server): void {
         serverTime: room.playback.serverTime,
       });
     }
-  }, 5_000);
+  }, 5_000).unref(); // the HTTP server keeps the process alive; this lets tests exit
 }
 
 function removeParticipant(io: Server, socket: Socket): void {
